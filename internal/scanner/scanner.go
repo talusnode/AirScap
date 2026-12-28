@@ -76,7 +76,7 @@ func (s *Scanner) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("discovery: %w", err)
 	}
-	slog.Debug("discovery OK", "name", info.Name, "serial", info.Serial, "ip", info.DeviceIP, "dataPort", info.DataPort, "controlPort", info.ControlPort)
+	slog.Debug("discovery OK", "name", info.Name, "ip", info.DeviceIP, "dataPort", info.DataPort, "controlPort", info.ControlPort)
 
 	// Update ports from discovery response
 	if info.DataPort != 0 {
@@ -163,7 +163,7 @@ func (s *Scanner) Connect(ctx context.Context) error {
 	}
 	s.scanParams = scanParams
 	s.mu.Unlock()
-	slog.Info("connected to scanner", "host", s.host, "name", info.Name, "serial", info.Serial, "deviceName", s.deviceName)
+	slog.Info("connected to scanner", "host", s.host, "name", info.Name, "deviceName", s.deviceName)
 	return nil
 }
 

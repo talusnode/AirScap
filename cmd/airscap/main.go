@@ -65,22 +65,22 @@ func main() {
 		if scannerIP == "" {
 			scannerIP = info.DeviceIP
 		}
-		slog.Info("scanner found", "ip", scannerIP, "name", info.Name, "serial", info.Serial)
+		slog.Info("scanner found", "ip", scannerIP, "name", info.Name)
 
 		// Derive password from serial if not explicitly set
 		if password == "" {
 			password = vens.PasswordFromSerial(info.Serial)
-			slog.Info("password derived from serial", "password", password)
+			slog.Info("scanner pairing password derived from serial")
 		}
 	}
 
-	// Compute identity from password
+	// Compute identity from password. Neither secret-derived value is logged.
 	identity, err := vens.ComputeIdentity(password)
 	if err != nil {
 		slog.Error("failed to compute identity", "err", err)
 		os.Exit(1)
 	}
-	slog.Info("identity computed", "identity", identity)
+	slog.Debug("scanner identity computed")
 
 	// Create and connect scanner
 	sc := scanner.New(scannerIP, vens.DefaultDataPort, vens.DefaultControlPort, identity)
@@ -318,11 +318,11 @@ func main() {
 		nil,
 	)
 	if err != nil {
-		slog.Error("mDNS registration failed", "err", err)
-		os.Exit(1)
+		slog.Warn("mDNS registration failed; continuing without optional advertisement", "err", err)
+	} else {
+		defer mdnsServer.Shutdown()
+		slog.Info("mDNS registered", "name", deviceName, "service", "_uscan._tcp")
 	}
-	defer mdnsServer.Shutdown()
-	slog.Info("mDNS registered", "name", deviceName, "service", "_uscan._tcp")
 
 	// Start HTTP server
 	go func() {

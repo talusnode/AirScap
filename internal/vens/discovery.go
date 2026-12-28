@@ -128,7 +128,6 @@ func FindScanner(ctx context.Context, opts DiscoveryOptions) (*DeviceInfo, error
 
 		slog.Info("found scanner",
 			"name", info.Name,
-			"serial", info.Serial,
 			"ip", info.DeviceIP,
 			"data_port", info.DataPort,
 			"control_port", info.ControlPort,

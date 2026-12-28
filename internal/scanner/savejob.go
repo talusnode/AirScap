@@ -3,6 +3,8 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -169,6 +171,83 @@ func generatePDFData(pages []vens.Page, dpi int, isBW bool, engine *ndlocr.Engin
 	return GeneratePDF(pages, dpi, isBW)
 }
 
+// completionMarker is written next to a job's output files only after every
+// file has been written and the scan itself finished without error. Its
+// presence lets downstream consumers (e.g. a Paperless-ngx intake script)
+// distinguish complete jobs from retained partial results.
+type completionMarker struct {
+	JobID     string   `json:"jobId"`
+	Completed string   `json:"completed"` // RFC3339
+	Pages     int      `json:"pages"`
+	Files     []string `json:"files"` // base names, in page order
+}
+
+// completionMarkerName returns the marker file name for a job.
+func completionMarkerName(jobID string) string {
+	return fmt.Sprintf("scan_%s.done", jobID)
+}
+
+// newJobID combines a sortable UTC timestamp with 128 bits of cryptographic
+// randomness so separate button jobs cannot overwrite each other's output.
+func newJobID() (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", fmt.Errorf("generate random job ID suffix: %w", err)
+	}
+	return fmt.Sprintf("%s_%x", time.Now().UTC().Format("20060102T150405.000000000Z"), random), nil
+}
+
+// syncDir persists a rename's directory entry. This matters because a file
+// sync alone does not guarantee the new name survives an abrupt power loss.
+func syncDir(dirPath string) error {
+	dir, err := os.Open(dirPath)
+	if err != nil {
+		return err
+	}
+	if err := dir.Sync(); err != nil {
+		_ = dir.Close()
+		return err
+	}
+	return dir.Close()
+}
+
+// writeFileAtomic writes data to path via a temporary file in the same
+// directory followed by rename and directory sync, so readers never observe
+// a partial file and a published name is durable across an abrupt power loss.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return err
+	}
+	return syncDir(dir)
+}
+
 // RunSaveJob executes a scan and saves the result to the filesystem.
 // ocrEngine may be nil to disable OCR.
 func RunSaveJob(sc *Scanner, cfg vens.ScanConfig, format string, savePath string, ocrEngine *ndlocr.Engine) (int, error) {
@@ -185,24 +264,38 @@ func RunSaveJob(sc *Scanner, cfg vens.ScanConfig, format string, savePath string
 		return 0, fmt.Errorf("scan returned no pages")
 	}
 
-	timestamp := time.Now().Format("20060102_150405")
+	jobID, err := newJobID()
+	if err != nil {
+		return len(pages), err
+	}
 	dpi := vens.QualityDPI[cfg.Quality]
 	if dpi == 0 {
 		dpi = 300
 	}
-
 	isBW := cfg.ColorMode == vens.ColorBW
 
+	return saveJobOutput(savePath, jobID, format, pages, dpi, isBW, ocrEngine, scanErr)
+}
+
+// saveJobOutput writes pages to savePath as scan_<jobID>.pdf or
+// scan_<jobID>_NNN.<ext>. Every file is written atomically. If all files are
+// written and scanErr is nil, a scan_<jobID>.done marker is written last.
+// When scanErr is non-nil the pages are still retained on disk (partial
+// result) but no marker is written, and scanErr is returned.
+func saveJobOutput(savePath, jobID, format string, pages []vens.Page, dpi int, isBW bool, ocrEngine *ndlocr.Engine, scanErr error) (int, error) {
+	var written []string
+
 	if format == "application/pdf" {
-		outPath := filepath.Join(savePath, fmt.Sprintf("scan_%s.pdf", timestamp))
+		name := fmt.Sprintf("scan_%s.pdf", jobID)
 		data, err := generatePDFData(pages, dpi, isBW, ocrEngine)
 		if err != nil {
 			return len(pages), fmt.Errorf("generate PDF: %w", err)
 		}
-		if err := os.WriteFile(outPath, data, 0644); err != nil {
+		if err := writeFileAtomic(filepath.Join(savePath, name), data, 0644); err != nil {
 			return len(pages), fmt.Errorf("write PDF: %w", err)
 		}
-		slog.Info("scan saved as PDF", "path", outPath, "pages", len(pages))
+		written = append(written, name)
+		slog.Info("scan saved as PDF", "path", filepath.Join(savePath, name), "pages", len(pages))
 	} else {
 		// Individual image files: extension matches actual data format
 		ext := "jpg"
@@ -210,16 +303,38 @@ func RunSaveJob(sc *Scanner, cfg vens.ScanConfig, format string, savePath string
 			ext = "tiff"
 		}
 		for i, p := range pages {
-			outPath := filepath.Join(savePath, fmt.Sprintf("scan_%s_%03d.%s", timestamp, i+1, ext))
-			if err := os.WriteFile(outPath, p.JPEG, 0644); err != nil {
+			name := fmt.Sprintf("scan_%s_%03d.%s", jobID, i+1, ext)
+			if err := writeFileAtomic(filepath.Join(savePath, name), p.JPEG, 0644); err != nil {
 				return len(pages), fmt.Errorf("write page %d: %w", i+1, err)
 			}
+			written = append(written, name)
 		}
 		slog.Info("scan saved as individual files", "path", savePath, "pages", len(pages), "ext", ext)
 	}
 
 	if scanErr != nil {
+		slog.Warn("partial result retained without completion marker", "jobId", jobID, "pages", len(pages))
 		return len(pages), fmt.Errorf("scan: %w", scanErr)
+	}
+
+	marker := completionMarker{
+		JobID:     jobID,
+		Completed: time.Now().UTC().Format(time.RFC3339),
+		Pages:     len(pages),
+		Files:     written,
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return len(pages), fmt.Errorf("encode completion marker: %w", err)
+	}
+	markerPath := filepath.Join(savePath, completionMarkerName(jobID))
+	if err := writeFileAtomic(markerPath, data, 0644); err != nil {
+		// A directory-sync error can occur after rename. Remove any marker that
+		// became visible so consumers never treat an erroring publication as done.
+		if removeErr := os.Remove(markerPath); removeErr == nil {
+			_ = syncDir(filepath.Dir(markerPath))
+		}
+		return len(pages), fmt.Errorf("write completion marker: %w", err)
 	}
 	return len(pages), nil
 }
